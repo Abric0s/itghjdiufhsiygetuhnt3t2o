@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.16...3.30)
 option(LASER_EYES_STANDALONE "Build against system libobs without obs-plugintemplate (Linux only)" OFF)
 
 if(LASER_EYES_STANDALONE)
-  project(laser-eyes VERSION 2.0.0 LANGUAGES C CXX)
+  project(laser-eyes VERSION 2.1.0 LANGUAGES C CXX)
 
   if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     # Без оптимизации нейросеть-детектор работает в разы медленнее
@@ -72,6 +72,8 @@ find_package(Threads REQUIRED)
 target_sources(${LE_TARGET} PRIVATE
   src/plugin-main.c
   src/laser-eyes-filter.c
+  src/thunder.c
+  src/thunder-engine.cpp
   src/face-tracker.cpp)
 
 target_include_directories(${LE_TARGET} PRIVATE src)

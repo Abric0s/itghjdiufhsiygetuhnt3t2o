@@ -1,11 +1,13 @@
 #include <obs-module.h>
 #include <graphics/graphics.h>
 #include <graphics/vec2.h>
+#include <graphics/vec3.h>
 #include <graphics/vec4.h>
 #include <math.h>
 #include <stdint.h>
 
 #include "face-tracker.h"
+#include "thunder.h"
 
 /* --- ключи настроек (старые остались прежними, чтобы сохранённые сцены не сломались) --- */
 #define S_EYE_L_X "eye_l_x"
@@ -27,6 +29,19 @@
 #define S_SCALE_FACE "scale_with_face"
 #define S_MIN_CONF "track_min_confidence"
 #define S_DETECT_SIZE "track_detect_size"
+/* молнии */
+#define S_BOLTS "bolts_enabled"
+#define S_BOLT_MIN "bolts_interval_min"
+#define S_BOLT_MAX "bolts_interval_max"
+#define S_BOLT_COUNT "bolts_per_strike"
+#define S_BOLT_POWER "bolts_power"
+#define S_BOLT_WIDTH "bolts_width"
+#define S_BOLT_REACH "bolts_reach"
+#define S_BOLT_SPREAD "bolts_spread"
+#define S_BOLT_COLOR "bolts_color"
+#define S_FLASH "bolts_flash"
+#define S_SHAKE "bolts_shake"
+#define S_BOLT_NOW "bolts_strike_now"
 
 #define T_(s) obs_module_text(s)
 
@@ -38,6 +53,10 @@
 #define FACE_HOLD_TIME 0.35f        /* сколько держим лучи после потери лица, сек */
 #define FADE_SPEED 5.0f             /* скорость появления/затухания лучей (1/сек) */
 #define REF_EYE_DIST 0.12f          /* типичное расстояние между глазами в долях высоты кадра */
+
+/* --- параметры молний --- */
+#define STRIKE_TIME 1.3f            /* сколько длится один удар, сек */
+#define MAX_BOLTS 3
 
 struct laser_eyes {
 	obs_source_t *source;
@@ -53,6 +72,15 @@ struct laser_eyes {
 	gs_eparam_t *p_glow;
 	gs_eparam_t *p_color;
 	gs_eparam_t *p_flicker;
+	gs_eparam_t *p_time;
+	gs_eparam_t *p_bolt[MAX_BOLTS];
+	gs_eparam_t *p_bolt_seed;
+	gs_eparam_t *p_bolt_count;
+	gs_eparam_t *p_bolt_color;
+	gs_eparam_t *p_bolt_width;
+	gs_eparam_t *p_bolt_energy;
+	gs_eparam_t *p_flash;
+	gs_eparam_t *p_shake;
 
 	/* ручные настройки */
 	struct vec2 eye_l;
@@ -73,6 +101,32 @@ struct laser_eyes {
 	bool scale_face;
 	float min_conf;
 	uint32_t detect_side;
+
+	/* настройки молний */
+	bool bolts_on;
+	float bolt_min;
+	float bolt_max;
+	int bolt_count;
+	float bolt_power;
+	float bolt_width;
+	float bolt_reach;
+	float bolt_spread;
+	float flash_amt;
+	float shake_amt;
+	struct vec4 bolt_color;
+
+	/* состояние молний */
+	bool striking;
+	bool force_strike;
+	float strike_t;
+	float next_strike;
+	float strike_energy; /* яркость молний прямо сейчас, 0..1.3 */
+	float strike_flash;
+	struct vec2 strike_shake;
+	int strike_bolts;
+	struct vec4 bolt_geo[MAX_BOLTS];
+	struct vec3 bolt_seed;
+	uint32_t rng;
 
 	/* анимация мерцания */
 	float time;
@@ -108,6 +162,67 @@ static const char *laser_eyes_name(void *unused)
 static inline float clampf(float v, float lo, float hi)
 {
 	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static float rand01(struct laser_eyes *f)
+{
+	uint32_t x = f->rng;
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	f->rng = x;
+	return (float)(x >> 8) * (1.0f / 16777216.0f);
+}
+
+/* Яркость молнии через t секунд после удара: несколько быстрых импульсов и затухающее послесвечение. */
+static float strike_energy_at(float t)
+{
+	static const float pt[4] = {0.0f, 0.085f, 0.17f, 0.31f};
+	static const float pa[4] = {1.0f, 0.55f, 0.85f, 0.4f};
+	float e = 0.0f;
+
+	for (int i = 0; i < 4; i++) {
+		if (t >= pt[i])
+			e += pa[i] * expf(-(t - pt[i]) / 0.06f);
+	}
+	e += 0.3f * expf(-t / 0.3f);
+
+	return e > 1.3f ? 1.3f : e;
+}
+
+/* Начинает новый удар: выбирает, где пройдут молнии. */
+static void start_strike(struct laser_eyes *f)
+{
+	/* центр, вокруг которого бьют молнии: между глазами или середина кадра */
+	float cx = 0.5f;
+	if (f->track) {
+		if (f->face_active)
+			cx = (f->cur_l.x + f->cur_r.x) * 0.5f;
+	} else {
+		cx = (f->eye_l.x + f->eye_r.x) * 0.5f;
+	}
+
+	f->strike_bolts = f->bolt_count;
+	f->strike_t = 0.0f;
+	f->striking = true;
+
+	/* молнии бьют по обе стороны от головы, чтобы не закрывать лицо */
+	float side = rand01(f) < 0.5f ? -1.0f : 1.0f;
+	float seeds[3];
+
+	for (int i = 0; i < MAX_BOLTS; i++) {
+		float off = 0.07f + rand01(f) * f->bolt_spread * 0.55f;
+		float ex = clampf(cx + side * off, 0.03f, 0.97f);
+		float ey = f->bolt_reach * (0.78f + 0.22f * rand01(f));
+		float sx = clampf(ex + (rand01(f) - 0.5f) * 0.28f, 0.0f, 1.0f);
+
+		vec4_set(&f->bolt_geo[i], sx, -0.03f, ex, ey);
+		seeds[i] = 1.0f + rand01(f) * 60.0f;
+		side = -side;
+	}
+	vec3_set(&f->bolt_seed, seeds[0], seeds[1], seeds[2]);
+
+	le_thunder_notify(0.55f + 0.45f * f->bolt_power);
 }
 
 static void set_dir(struct vec2 *dir, double degrees)
@@ -149,6 +264,24 @@ static void laser_eyes_update(void *data, obs_data_t *settings)
 	if (side > 1280)
 		side = 1280;
 	f->detect_side = (uint32_t)side;
+
+	f->bolts_on = obs_data_get_bool(settings, S_BOLTS);
+	f->bolt_min = clampf((float)obs_data_get_double(settings, S_BOLT_MIN), 0.5f, 120.0f);
+	f->bolt_max = clampf((float)obs_data_get_double(settings, S_BOLT_MAX), 0.5f, 120.0f);
+	if (f->bolt_max < f->bolt_min)
+		f->bolt_max = f->bolt_min;
+	f->bolt_count = (int)obs_data_get_int(settings, S_BOLT_COUNT);
+	if (f->bolt_count < 1)
+		f->bolt_count = 1;
+	if (f->bolt_count > MAX_BOLTS)
+		f->bolt_count = MAX_BOLTS;
+	f->bolt_power = clampf((float)obs_data_get_double(settings, S_BOLT_POWER), 0.0f, 2.0f);
+	f->bolt_width = clampf((float)obs_data_get_double(settings, S_BOLT_WIDTH), 0.001f, 0.03f);
+	f->bolt_reach = clampf((float)obs_data_get_double(settings, S_BOLT_REACH), 0.2f, 1.0f);
+	f->bolt_spread = clampf((float)obs_data_get_double(settings, S_BOLT_SPREAD), 0.0f, 1.0f);
+	f->flash_amt = clampf((float)obs_data_get_double(settings, S_FLASH), 0.0f, 1.0f);
+	f->shake_amt = clampf((float)obs_data_get_double(settings, S_SHAKE), 0.0f, 1.0f);
+	vec4_from_rgba(&f->bolt_color, (uint32_t)obs_data_get_int(settings, S_BOLT_COLOR));
 }
 
 static void *laser_eyes_create(obs_data_t *settings, obs_source_t *source)
@@ -157,6 +290,9 @@ static void *laser_eyes_create(obs_data_t *settings, obs_source_t *source)
 	f->source = source;
 	f->flicker = 1.0f;
 	f->since_seen = 1000.0f;
+	f->rng = 2463534242u ^ (uint32_t)(uintptr_t)source;
+	if (!f->rng)
+		f->rng = 2463534242u;
 
 	char *path = obs_module_file("laser_eyes.effect");
 	if (!path) {
@@ -187,6 +323,17 @@ static void *laser_eyes_create(obs_data_t *settings, obs_source_t *source)
 	f->p_glow = gs_effect_get_param_by_name(f->effect, "glow");
 	f->p_color = gs_effect_get_param_by_name(f->effect, "beam_color");
 	f->p_flicker = gs_effect_get_param_by_name(f->effect, "flicker");
+	f->p_time = gs_effect_get_param_by_name(f->effect, "time");
+	f->p_bolt[0] = gs_effect_get_param_by_name(f->effect, "bolt_a");
+	f->p_bolt[1] = gs_effect_get_param_by_name(f->effect, "bolt_b");
+	f->p_bolt[2] = gs_effect_get_param_by_name(f->effect, "bolt_c");
+	f->p_bolt_seed = gs_effect_get_param_by_name(f->effect, "bolt_seed");
+	f->p_bolt_count = gs_effect_get_param_by_name(f->effect, "bolt_count");
+	f->p_bolt_color = gs_effect_get_param_by_name(f->effect, "bolt_color");
+	f->p_bolt_width = gs_effect_get_param_by_name(f->effect, "bolt_width");
+	f->p_bolt_energy = gs_effect_get_param_by_name(f->effect, "bolt_energy");
+	f->p_flash = gs_effect_get_param_by_name(f->effect, "flash");
+	f->p_shake = gs_effect_get_param_by_name(f->effect, "shake");
 	obs_leave_graphics();
 
 	f->tracker = le_tracker_create();
@@ -194,6 +341,7 @@ static void *laser_eyes_create(obs_data_t *settings, obs_source_t *source)
 		blog(LOG_WARNING, "[laser-eyes] could not start the tracking thread, manual mode only");
 
 	laser_eyes_update(f, settings);
+	f->next_strike = 1.0f + rand01(f) * 1.5f; /* первая молния почти сразу */
 	return f;
 }
 
@@ -217,10 +365,18 @@ static void laser_eyes_destroy(void *data)
 	bfree(f);
 }
 
+static void tick_tracking(struct laser_eyes *f, float seconds);
+static void tick_strike(struct laser_eyes *f, float seconds);
+
 static void laser_eyes_tick(void *data, float seconds)
 {
-	struct laser_eyes *f = data;
+	struct laser_eyes *f0 = data;
+	tick_tracking(f0, seconds);
+	tick_strike(f0, seconds);
+}
 
+static void tick_tracking(struct laser_eyes *f, float seconds)
+{
 	f->time += seconds;
 	if (f->time > 3600.0f)
 		f->time -= 3600.0f;
@@ -287,6 +443,46 @@ static void laser_eyes_tick(void *data, float seconds)
 		f->visibility = fminf(goal, f->visibility + seconds * FADE_SPEED);
 	else
 		f->visibility = fmaxf(goal, f->visibility - seconds * FADE_SPEED);
+}
+
+static void tick_strike(struct laser_eyes *f, float seconds)
+{
+	if (!f->bolts_on) {
+		f->striking = false;
+		f->strike_energy = 0.0f;
+		f->strike_flash = 0.0f;
+		vec2_zero(&f->strike_shake);
+		return;
+	}
+
+	if (!f->striking) {
+		f->next_strike -= seconds;
+		if (f->force_strike || f->next_strike <= 0.0f)
+			start_strike(f);
+		f->force_strike = false;
+	} else {
+		f->strike_t += seconds;
+	}
+
+	if (f->striking) {
+		float t = f->strike_t;
+		float e = strike_energy_at(t);
+
+		f->strike_energy = e * f->bolt_power;
+		f->strike_flash = (e > 1.0f ? 1.0f : e) * f->flash_amt * (f->bolt_power > 1.0f ? 1.0f : f->bolt_power);
+
+		/* тряска: затухающие колебания 11 и 15 Гц */
+		float mag = f->shake_amt * 0.014f * expf(-t / 0.22f) * (f->bolt_power > 1.0f ? 1.0f : f->bolt_power);
+		vec2_set(&f->strike_shake, sinf(t * 70.0f) * mag, sinf(t * 93.0f + 1.0f) * mag);
+
+		if (t > STRIKE_TIME) {
+			f->striking = false;
+			f->strike_energy = 0.0f;
+			f->strike_flash = 0.0f;
+			vec2_zero(&f->strike_shake);
+			f->next_strike = f->bolt_min + rand01(f) * (f->bolt_max - f->bolt_min);
+		}
+	}
 }
 
 /*
@@ -409,8 +605,9 @@ static void laser_eyes_render(void *data, gs_effect_t *unused)
 	if (f->track && f->capture_wait <= 0.0f)
 		capture_for_detection(f, target, parent, cx, cy);
 
-	/* лица нет — лучей нет, просто пропускаем кадр как есть */
-	if (f->visibility < 0.002f) {
+	/* лица нет и молния не бьёт — просто пропускаем кадр как есть */
+	bool strike_visible = f->strike_energy > 0.002f || f->strike_flash > 0.002f;
+	if (f->visibility < 0.002f && !strike_visible) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
@@ -435,6 +632,10 @@ static void laser_eyes_render(void *data, gs_effect_t *unused)
 			width *= clampf(f->cur_dist / REF_EYE_DIST, 0.4f, 2.5f);
 	}
 
+	/* в момент удара лазеры "заряжаются" от молнии: толще и ярче */
+	float surge = f->strike_energy > 1.0f ? 1.0f : f->strike_energy;
+	width *= 1.0f + 0.35f * surge;
+
 	struct vec2 dir_l, dir_r;
 	set_dir(&dir_l, angle_l);
 	set_dir(&dir_r, angle_r);
@@ -451,7 +652,18 @@ static void laser_eyes_render(void *data, gs_effect_t *unused)
 	gs_effect_set_float(f->p_width, width);
 	gs_effect_set_float(f->p_glow, f->glow);
 	gs_effect_set_vec4(f->p_color, &f->color);
-	gs_effect_set_float(f->p_flicker, f->flicker * f->visibility);
+	gs_effect_set_float(f->p_flicker, f->flicker * f->visibility * (1.0f + 0.6f * surge));
+	gs_effect_set_float(f->p_time, f->time);
+
+	for (int i = 0; i < MAX_BOLTS; i++)
+		gs_effect_set_vec4(f->p_bolt[i], &f->bolt_geo[i]);
+	gs_effect_set_vec3(f->p_bolt_seed, &f->bolt_seed);
+	gs_effect_set_float(f->p_bolt_count, (float)f->strike_bolts);
+	gs_effect_set_vec4(f->p_bolt_color, &f->bolt_color);
+	gs_effect_set_float(f->p_bolt_width, f->bolt_width);
+	gs_effect_set_float(f->p_bolt_energy, f->strike_energy);
+	gs_effect_set_float(f->p_flash, f->strike_flash);
+	gs_effect_set_vec2(f->p_shake, &f->strike_shake);
 
 	/* лучи уже подмешаны к кадру прямо в шейдере */
 	obs_source_process_filter_end(f->source, f->effect, 0, 0);
@@ -486,6 +698,16 @@ static bool track_modified(obs_properties_t *props, obs_property_t *property, ob
 	UNUSED_PARAMETER(property);
 	apply_visibility(props, settings);
 	return true;
+}
+
+static bool strike_now_clicked(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	struct laser_eyes *f = data;
+	if (f)
+		f->force_strike = true;
+	return false;
 }
 
 static obs_properties_t *laser_eyes_properties(void *data)
@@ -524,6 +746,21 @@ static obs_properties_t *laser_eyes_properties(void *data)
 	obs_properties_add_float_slider(p, S_FLICKER, T_("LaserEyes.Flicker"), 0.0, 1.0, 0.01);
 	obs_properties_add_float_slider(p, S_FLICKER_SPEED, T_("LaserEyes.FlickerSpeed"), 0.1, 30.0, 0.1);
 
+	/* --- молнии: сворачиваемый блок с галочкой в заголовке --- */
+	obs_properties_t *b = obs_properties_create();
+	obs_properties_add_button(b, S_BOLT_NOW, T_("LaserEyes.Bolts.Now"), strike_now_clicked);
+	obs_properties_add_float_slider(b, S_BOLT_MIN, T_("LaserEyes.Bolts.Min"), 0.5, 60.0, 0.5);
+	obs_properties_add_float_slider(b, S_BOLT_MAX, T_("LaserEyes.Bolts.Max"), 0.5, 120.0, 0.5);
+	obs_properties_add_int_slider(b, S_BOLT_COUNT, T_("LaserEyes.Bolts.Count"), 1, MAX_BOLTS, 1);
+	obs_properties_add_float_slider(b, S_BOLT_POWER, T_("LaserEyes.Bolts.Power"), 0.1, 2.0, 0.05);
+	obs_properties_add_float_slider(b, S_BOLT_WIDTH, T_("LaserEyes.Bolts.Width"), 0.001, 0.02, 0.0005);
+	obs_properties_add_float_slider(b, S_BOLT_REACH, T_("LaserEyes.Bolts.Reach"), 0.2, 1.0, 0.01);
+	obs_properties_add_float_slider(b, S_BOLT_SPREAD, T_("LaserEyes.Bolts.Spread"), 0.0, 1.0, 0.01);
+	obs_properties_add_color(b, S_BOLT_COLOR, T_("LaserEyes.Bolts.Color"));
+	obs_properties_add_float_slider(b, S_FLASH, T_("LaserEyes.Bolts.Flash"), 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(b, S_SHAKE, T_("LaserEyes.Bolts.Shake"), 0.0, 1.0, 0.01);
+	obs_properties_add_group(p, S_BOLTS, T_("LaserEyes.Bolts"), OBS_GROUP_CHECKABLE, b);
+
 	/* data == NULL, если OBS просто запрашивает список свойств типа источника */
 	if (f) {
 		obs_data_t *settings = obs_source_get_settings(f->source);
@@ -547,15 +784,29 @@ static void laser_eyes_defaults(obs_data_t *s)
 	obs_data_set_default_double(s, S_EYE_L_Y, 0.40);
 	obs_data_set_default_double(s, S_EYE_R_X, 0.57);
 	obs_data_set_default_double(s, S_EYE_R_Y, 0.40);
-	obs_data_set_default_double(s, S_ANGLE_L, 100.0);
-	obs_data_set_default_double(s, S_ANGLE_R, 80.0);
+	obs_data_set_default_double(s, S_ANGLE_L, 96.0);
+	obs_data_set_default_double(s, S_ANGLE_R, 84.0);
 	obs_data_set_default_double(s, S_LENGTH, 1.5);
 	obs_data_set_default_double(s, S_WIDTH, 0.012);
 	obs_data_set_default_double(s, S_GLOW, 1.2);
-	/* красный: OBS хранит цвет как 0xAABBGGRR, поэтому 0xFF2020FF = R:FF G:20 B:20 */
-	obs_data_set_default_int(s, S_COLOR, 0xFF2020FF);
-	obs_data_set_default_double(s, S_FLICKER, 0.25);
-	obs_data_set_default_double(s, S_FLICKER_SPEED, 8.0);
+	/* раскалённый золотисто-белый, как на референсе. OBS хранит цвет как 0xAABBGGRR:
+	 * 0xFF59D1FF = R:FF G:D1 B:59 */
+	obs_data_set_default_int(s, S_COLOR, 0xFF59D1FF);
+	obs_data_set_default_double(s, S_FLICKER, 0.2);
+	obs_data_set_default_double(s, S_FLICKER_SPEED, 9.0);
+
+	obs_data_set_default_bool(s, S_BOLTS, true);
+	obs_data_set_default_double(s, S_BOLT_MIN, 3.0);
+	obs_data_set_default_double(s, S_BOLT_MAX, 8.0);
+	obs_data_set_default_int(s, S_BOLT_COUNT, 2);
+	obs_data_set_default_double(s, S_BOLT_POWER, 1.0);
+	obs_data_set_default_double(s, S_BOLT_WIDTH, 0.0045);
+	obs_data_set_default_double(s, S_BOLT_REACH, 0.75);
+	obs_data_set_default_double(s, S_BOLT_SPREAD, 0.5);
+	/* холодный электрический голубой: 0xFFFFBF9E = R:9E G:BF B:FF */
+	obs_data_set_default_int(s, S_BOLT_COLOR, 0xFFFFBF9E);
+	obs_data_set_default_double(s, S_FLASH, 0.6);
+	obs_data_set_default_double(s, S_SHAKE, 0.5);
 }
 
 struct obs_source_info laser_eyes_filter = {

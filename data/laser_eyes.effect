@@ -1,6 +1,13 @@
+// Laser Eyes 2.1
+//  - раскалённые лазеры: белое ядро, цветная оболочка, сияние, вспышка в глазу, "живая" рябь
+//  - молнии сверху: ломаный ствол, ответвления, вспышка неба, тряска кадра, хроматическая аберрация
+//
+// Все координаты в "аспектном" пространстве: y в [0,1], x в [0,aspect].
+
 uniform float4x4 ViewProj;
 uniform texture2d image;
 
+// --- лазеры ---
 uniform float2 eye_l;
 uniform float2 eye_r;
 uniform float2 dir_l;
@@ -11,6 +18,19 @@ uniform float beam_width;
 uniform float glow;
 uniform float4 beam_color;
 uniform float flicker;
+uniform float time;
+
+// --- молнии (координаты начала и конца в долях кадра: x, y, x, y) ---
+uniform float4 bolt_a;
+uniform float4 bolt_b;
+uniform float4 bolt_c;
+uniform float3 bolt_seed;
+uniform float bolt_count;
+uniform float4 bolt_color;
+uniform float bolt_width;
+uniform float bolt_energy;
+uniform float flash;
+uniform float2 shake;
 
 sampler_state textureSampler {
 	Filter    = Linear;
@@ -31,46 +51,213 @@ VertData VSDefault(VertData v_in)
 	return vert_out;
 }
 
-// Возвращает (ореол, ядро) для одного луча.
-// Все координаты в "аспектном" пространстве: y в [0,1], x в [0,aspect].
-float2 beam(float2 p, float2 o, float2 d)
+float hash11(float n)
+{
+	return frac(sin(n * 12.9898 + 78.233) * 43758.5453);
+}
+
+// ---------------------------------------------------------------- лазеры
+
+// Возвращает (ореол, внутреннее свечение, белое ядро, широкое сияние) одного луча.
+float4 beam(float2 p, float2 o, float2 d, float w0)
 {
 	float2 v = p - o;
 	float raw = dot(v, d);
 	float t = clamp(raw, 0.0, beam_length);
+	float k = t / beam_length;
+
 	float dist = length(v - d * t);
 
-	float along = 1.0 - 0.5 * (t / beam_length);
-	float endfade = saturate((beam_length - raw) / (beam_length * 0.1));
+	// бегущая вдоль луча рябь и дрожание краёв: луч "кипит"
+	float ripple = 1.0 + 0.10 * sin(raw * 70.0 - time * 48.0) + 0.07 * sin(raw * 23.0 - time * 19.0 + 1.7);
+	dist = max(dist + sin(raw * 150.0 - time * 63.0) * w0 * 0.10, 0.0);
 
-	float w = beam_width;
-	float halo = exp(-(dist * dist) / (w * w * 6.0)) * along * endfade;
-	float core = exp(-(dist * dist) / (w * w * 0.25)) * along * endfade;
+	// луч чуть расширяется к концу, как на референсе
+	float w = w0 * (0.8 + 0.45 * k);
 
-	// яркая точка в самом глазу
-	float eye = exp(-dot(v, v) / (w * w * 9.0));
-	return float2(halo + eye, core + eye * 0.7);
+	float along = (1.0 - 0.3 * k) * ripple;
+	float endfade = saturate((beam_length - raw) / (beam_length * 0.08));
+	float a = along * endfade;
+
+	float d2 = dist * dist;
+	float w2 = w * w;
+
+	float q = d2 / (w2 * 1.9);
+	float core = exp(-(q * q)) * a;                 // плоская "трубка" раскалённого ядра
+	float inner = exp(-d2 / (w2 * 2.6)) * a;       // яркая цветная оболочка
+	float halo = exp(-d2 / (w2 * 18.0)) * a;       // ореол
+	float bloom = (1.0 / (1.0 + d2 / (w2 * 160.0))) * a * 0.18; // дальнее сияние
+
+	return float4(halo, inner, core, bloom);
 }
+
+// Вспышка в самом глазу: яркий диск, ореол, горизонтальная и вертикальная "звезда".
+float4 eyeflare(float2 p, float2 o, float w)
+{
+	float2 v = p - o;
+	float r2 = dot(v, v);
+	float w2 = w * w;
+
+	float disc = exp(-r2 / (w2 * 2.2));
+	float halo = exp(-r2 / (w2 * 30.0));
+	float streak = exp(-abs(v.y) / (w * 0.8)) * exp(-abs(v.x) / (w * 7.0));
+	float star = exp(-abs(v.x) / (w * 0.5)) * exp(-abs(v.y) / (w * 5.0)) * 0.35;
+
+	return float4(halo, disc, streak * 0.9 + star, 0.0);
+}
+
+// ---------------------------------------------------------------- молнии
+
+float seg_dist(float2 p, float2 a, float2 b)
+{
+	float2 pa = p - a;
+	float2 ba = b - a;
+	float h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.000001), 0.0, 1.0);
+	return length(pa - ba * h);
+}
+
+// Расстояние от точки до главного ствола молнии и до её ответвлений: (ствол, ветви).
+float2 bolt_dist(float2 p, float4 geo, float seed)
+{
+	float2 s = float2(geo.x * aspect, geo.y);
+	float2 e = float2(geo.z * aspect, geo.w);
+	float2 dir = e - s;
+	float len = max(length(dir), 0.001);
+	float2 n = dir / len;
+	float2 perp = float2(-n.y, n.x);
+
+	float dmain = 10.0;
+	float dbr = 10.0;
+
+	// далеко от молнии — ничего не считаем
+	float lim = len * 0.42 + bolt_width * 40.0;
+	if (seg_dist(p, s, e) > lim)
+		return float2(dmain, dbr);
+
+	float2 prev = s;
+	for (float k = 1.0; k <= 8.0; k += 1.0) {
+		float f = k / 8.0;
+		float env = sin(3.14159 * f);
+		float2 cur = s + dir * f + perp * ((hash11(seed + k * 3.17) - 0.5) * len * 0.30 * env);
+
+		// малый излом посередине каждого звена
+		float2 sd = cur - prev;
+		float2 sp = float2(-sd.y, sd.x);
+		float2 mid = (prev + cur) * 0.5 + sp * ((hash11(seed + k * 5.31 + 9.0) - 0.5) * 0.7);
+
+		dmain = min(dmain, seg_dist(p, prev, mid));
+		dmain = min(dmain, seg_dist(p, mid, cur));
+
+		// ответвление
+		float hb = hash11(seed + k * 7.77 + 31.0);
+		if (hb > 0.5 && k > 1.5 && k < 7.5) {
+			float side = hash11(seed + k * 2.13 + 57.0) - 0.5;
+			float2 bd = normalize(n + perp * (side * 2.6));
+			float2 bp = float2(-bd.y, bd.x);
+			float bl = len * (0.10 + 0.16 * hash11(seed + k * 4.4 + 71.0));
+			float2 b1 = cur + bd * (bl * 0.5) + bp * ((hash11(seed + k * 6.1 + 13.0) - 0.5) * bl * 0.4);
+			float2 b2 = cur + bd * bl;
+			dbr = min(dbr, seg_dist(p, cur, b1));
+			dbr = min(dbr, seg_dist(p, b1, b2));
+		}
+
+		prev = cur;
+	}
+
+	return float2(dmain, dbr);
+}
+
+// Возвращает (ядро, свечение, ореол, дальнее сияние) одной молнии.
+float4 bolt_shade(float2 p, float4 geo, float seed)
+{
+	float2 d = bolt_dist(p, geo, seed);
+	float w = bolt_width;
+	float w2 = w * w;
+
+	float dm2 = d.x * d.x;
+	float db2 = d.y * d.y;
+
+	float core = exp(-dm2 / (w2 * 0.22)) + exp(-db2 / (w2 * 0.12)) * 0.7;
+	float mid = exp(-dm2 / (w2 * 8.0)) + exp(-db2 / (w2 * 3.0)) * 0.5;
+	float halo = exp(-dm2 / (w2 * 70.0)) + exp(-db2 / (w2 * 25.0)) * 0.3;
+	float wide = 1.0 / (1.0 + dm2 / (w2 * 500.0));
+
+	return float4(core, mid, halo, wide);
+}
+
+// ---------------------------------------------------------------- пиксельный шейдер
 
 float4 PSLaser(VertData v_in) : TARGET
 {
-	float4 base = image.Sample(textureSampler, v_in.uv);
+	// при ударе молнии весь кадр (вместе с эффектами) трясётся
+	float2 uv = v_in.uv + shake;
 
-	float2 p  = float2(v_in.uv.x * aspect, v_in.uv.y);
+	// хроматическая аберрация, пропорциональная тряске
+	float2 ca = shake * 0.9;
+	float4 base = image.Sample(textureSampler, uv);
+	float4 s_r = image.Sample(textureSampler, uv + ca);
+	float4 s_b = image.Sample(textureSampler, uv - ca);
+	base.r = s_r.r;
+	base.b = s_b.b;
+
+	float2 p  = float2(uv.x * aspect, uv.y);
 	float2 ol = float2(eye_l.x * aspect, eye_l.y);
 	float2 or_ = float2(eye_r.x * aspect, eye_r.y);
 
-	float2 a = beam(p, ol, dir_l);
-	float2 b = beam(p, or_, dir_r);
-
-	float halo = (a.x + b.x) * glow * flicker;
-	float core = saturate(a.y + b.y) * flicker;
-
 	float3 rgb = base.rgb;
-	rgb += beam_color.rgb * halo;
-	rgb = lerp(rgb, float3(1.0, 1.0, 1.0), saturate(core));
 
-	return float4(saturate(rgb), base.a);
+	// ---------- лазеры ----------
+	float4 a = beam(p, ol, dir_l, beam_width);
+	float4 b = beam(p, or_, dir_r, beam_width);
+	float4 fa = eyeflare(p, ol, beam_width);
+	float4 fb = eyeflare(p, or_, beam_width);
+
+	float halo = (a.x + b.x + fa.x) * glow * flicker;
+	float inner = (a.y + b.y + fa.y) * flicker;
+	float bloom = (a.w + b.w) * glow * flicker;
+	float streak = (fa.z + fb.z) * flicker;
+	float core = saturate(a.z + b.z + fa.y + fb.y) * saturate(flicker * 1.2);
+
+	float3 hot = lerp(beam_color.rgb, float3(1.0, 1.0, 1.0), 0.5);
+
+	rgb += beam_color.rgb * (halo * 0.75 + bloom * 0.6);
+	rgb += hot * (inner * 1.1 * glow);
+	rgb += lerp(beam_color.rgb, float3(1.0, 1.0, 1.0), 0.6) * streak * glow;
+	rgb = lerp(rgb, float3(1.0, 1.0, 1.0), core);
+
+	float laser_a = saturate(max(halo * 0.5, max(inner, core)));
+
+	// ---------- молнии ----------
+	float bolt_a_out = 0.0;
+	if (bolt_energy > 0.002) {
+		float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+
+		acc += bolt_shade(p, bolt_a, bolt_seed.x);
+		if (bolt_count > 1.5)
+			acc += bolt_shade(p, bolt_b, bolt_seed.y);
+		if (bolt_count > 2.5)
+			acc += bolt_shade(p, bolt_c, bolt_seed.z);
+
+		float shimmer = 0.9 + 0.1 * sin(time * 130.0);
+		float e = bolt_energy * shimmer;
+
+		rgb += bolt_color.rgb * (acc.y * 1.0 + acc.z * 0.85 + acc.w * 0.22) * e;
+		rgb += float3(1.0, 1.0, 1.0) * acc.y * 0.12 * e;
+		rgb = lerp(rgb, float3(1.0, 1.0, 1.0), saturate(acc.x * e * 1.6));
+
+		bolt_a_out = saturate(max(acc.y, acc.z * 0.6) * e);
+	}
+
+	// ---------- вспышка неба ----------
+	if (flash > 0.002) {
+		float up = 1.0 - saturate(uv.y);
+		float sky = 0.06 + 0.22 * up * up;
+		rgb = rgb * (1.0 + flash * 0.28) + bolt_color.rgb * flash * sky;
+		rgb = lerp(rgb, float3(1.0, 1.0, 1.0), flash * flash * 0.12);
+	}
+
+	float out_a = saturate(max(base.a, max(laser_a, bolt_a_out)));
+	return float4(saturate(rgb), out_a);
 }
 
 technique Draw
