@@ -1,0 +1,29 @@
+name: Build Windows plugin
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake --preset windows-x64
+
+      - name: Build
+        run: cmake --build --preset windows-x64 --config Release --parallel
+
+      - name: Install into release folder
+        run: cmake --install build_x64 --config Release --prefix "${{ github.workspace }}/release"
+
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: laser-eyes-windows-x64
+          path: release
+          if-no-files-found: error
