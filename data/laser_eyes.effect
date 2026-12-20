@@ -1,0 +1,83 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+
+uniform float2 eye_l;
+uniform float2 eye_r;
+uniform float2 dir_l;
+uniform float2 dir_r;
+uniform float aspect;
+uniform float beam_length;
+uniform float beam_width;
+uniform float glow;
+uniform float4 beam_color;
+uniform float flicker;
+
+sampler_state textureSampler {
+	Filter    = Linear;
+	AddressU  = Clamp;
+	AddressV  = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = v_in.uv;
+	return vert_out;
+}
+
+// Возвращает (ореол, ядро) для одного луча.
+// Все координаты в "аспектном" пространстве: y в [0,1], x в [0,aspect].
+float2 beam(float2 p, float2 o, float2 d)
+{
+	float2 v = p - o;
+	float raw = dot(v, d);
+	float t = clamp(raw, 0.0, beam_length);
+	float dist = length(v - d * t);
+
+	float along = 1.0 - 0.5 * (t / beam_length);
+	float endfade = saturate((beam_length - raw) / (beam_length * 0.1));
+
+	float w = beam_width;
+	float halo = exp(-(dist * dist) / (w * w * 6.0)) * along * endfade;
+	float core = exp(-(dist * dist) / (w * w * 0.25)) * along * endfade;
+
+	// яркая точка в самом глазу
+	float eye = exp(-dot(v, v) / (w * w * 9.0));
+	return float2(halo + eye, core + eye * 0.7);
+}
+
+float4 PSLaser(VertData v_in) : TARGET
+{
+	float4 base = image.Sample(textureSampler, v_in.uv);
+
+	float2 p  = float2(v_in.uv.x * aspect, v_in.uv.y);
+	float2 ol = float2(eye_l.x * aspect, eye_l.y);
+	float2 or_ = float2(eye_r.x * aspect, eye_r.y);
+
+	float2 a = beam(p, ol, dir_l);
+	float2 b = beam(p, or_, dir_r);
+
+	float halo = (a.x + b.x) * glow * flicker;
+	float core = saturate(a.y + b.y) * flicker;
+
+	float3 rgb = base.rgb;
+	rgb += beam_color.rgb * halo;
+	rgb = lerp(rgb, float3(1.0, 1.0, 1.0), saturate(core));
+
+	return float4(saturate(rgb), base.a);
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLaser(v_in);
+	}
+}
